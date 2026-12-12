@@ -1,0 +1,68 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Frontend build outputs & caches
+frontend/dist/
+dist/
+.vite/
+frontend/.vite/
+
+# Build-generated binaries, object files, and libraries
+build/
+*.exe
+*.o
+*.obj
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+*.out
+
+# Scratch scripts, temporary outputs, and test artifacts
+scratch/
+backend/tempCodeRunnerFile.*
+tempCodeRunnerFile.*
+backend/reset-demo-admin.*
+
+# Unreferenced personal/local media assets
+frontend/WhatsApp Image 2026-10-31 at 3.37.37 PM.jpeg
+
+# Environment & secrets
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.crt
+*secret*
+*credentials*
+*cookies*.txt
+live_cookies.txt
+
+# SQLite databases & journal files
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs & temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+test_execution_log.txt
+out.txt
+err.txt
+
+# Local IDE & OS configuration
+.vscode/
+backend/.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
