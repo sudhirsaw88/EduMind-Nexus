@@ -1,0 +1,44 @@
+# Stage 1: Build React/Vite frontend
+FROM node:20-bookworm-slim AS frontend-builder
+WORKDIR /src/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/index.html frontend/vite.config.js ./
+COPY frontend/src ./src
+ENV VITE_API_BASE_URL=/api
+RUN npm run build
+
+# Stage 2: Compile C++14 backend and build seeded SQLite database
+FROM debian:bookworm-slim AS backend-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    g++ \
+    libc6-dev \
+    libargon2-dev \
+    libssl-dev \
+    sqlite3 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY backend/main.cpp ./backend/main.cpp
+COPY backend/deps ./backend/deps
+COPY database/demo_college_seed.sql ./database/demo_college_seed.sql
+RUN mkdir -p /out \
+    && gcc -O2 -DSQLITE_THREADSAFE=1 -c ./backend/deps/sqlite3.c -o /tmp/sqlite3.o \
+    && g++ -std=c++14 -O2 -Wall -Wextra -I./backend/deps ./backend/main.cpp /tmp/sqlite3.o \
+        -lpthread -largon2 -lcrypto -ldl -o /out/edumind_server \
+    && sqlite3 /out/seed.db < ./database/demo_college_seed.sql
+
+# Stage 3: Minimal Debian runtime image
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libargon2-1 \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=backend-builder /out/edumind_server /app/edumind_server
+COPY --from=backend-builder /out/seed.db /app/seed.db
+COPY --from=frontend-builder /src/frontend/dist /app/public
+COPY docker-entrypoint.sh /app/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoint.sh
+EXPOSE 80
+ENTRYPOINT ["/app/docker-entrypoint.sh"]

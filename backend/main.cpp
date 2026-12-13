@@ -1,14 +1,21 @@
+#ifdef _WIN32
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#endif
 
 #include "httplib.h"
 #include "json.hpp"
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#endif
 #include <argon2.h>
 #include <sqlite3.h>
 #include "faqs_data.h"
@@ -188,11 +195,18 @@ json QueryRows(sqlite3 *db, const std::string &sql,
 }
 
 void SecureRandom(unsigned char *buffer, std::size_t length) {
+#ifdef _WIN32
     if (length > std::numeric_limits<ULONG>::max() ||
         !BCRYPT_SUCCESS(BCryptGenRandom(nullptr, buffer, static_cast<ULONG>(length),
                                         BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
         throw std::runtime_error("Windows secure random number generation failed");
     }
+#else
+    if (length > static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        RAND_bytes(buffer, static_cast<int>(length)) != 1) {
+        throw std::runtime_error("OpenSSL secure random number generation failed");
+    }
+#endif
 }
 
 std::string HexEncode(const unsigned char *data, std::size_t length) {
@@ -207,6 +221,7 @@ std::string HexEncode(const unsigned char *data, std::size_t length) {
 }
 
 std::string HashSessionToken(const std::string &token) {
+#ifdef _WIN32
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
     std::vector<unsigned char> hashObject;
@@ -265,6 +280,32 @@ std::string HashSessionToken(const std::string &token) {
     }
     BCryptCloseAlgorithmProvider(algorithm, 0);
     return result;
+#else
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        throw std::runtime_error("Could not allocate OpenSSL EVP context");
+    }
+    std::string result;
+    try {
+        if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
+            throw std::runtime_error("Could not initialize OpenSSL SHA-256");
+        }
+        if (EVP_DigestUpdate(ctx, token.data(), token.size()) != 1) {
+            throw std::runtime_error("Could not hash session token");
+        }
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int digestLength = 0;
+        if (EVP_DigestFinal_ex(ctx, digest, &digestLength) != 1) {
+            throw std::runtime_error("Could not finish session token hash");
+        }
+        result = HexEncode(digest, digestLength);
+    } catch (...) {
+        EVP_MD_CTX_free(ctx);
+        throw;
+    }
+    EVP_MD_CTX_free(ctx);
+    return result;
+#endif
 }
 
 std::string HashPassword(const std::string &password) {
@@ -791,7 +832,27 @@ bool AuthorizeStudent(const AuthenticatedUser &user, int studentId,
     return true;
 }
 
-bool IsAllowedFrontendOrigin(const std::string &origin) {
+bool IsValidHostnameHeader(const std::string &host) {
+    if (host.empty() || host.size() > 253) {
+        return false;
+    }
+    for (unsigned char ch : host) {
+        const bool allowed = (std::isalnum(ch) != 0) || ch == '.' || ch == '-' || ch == ':';
+        if (!allowed) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool MatchesHttpsHost(const std::string &origin, const std::string &host) {
+    if (!IsValidHostnameHeader(host)) {
+        return false;
+    }
+    return origin == ("https://" + host);
+}
+
+bool IsAllowedFrontendOrigin(const httplib::Request &request, const std::string &origin) {
     if (origin.empty()) {
         return true;
     }
@@ -813,12 +874,46 @@ bool IsAllowedFrontendOrigin(const std::string &origin) {
             return true;
         }
     }
+
+    // Same-origin HTTPS validation for Vercel deployment hosts
+    if (origin.rfind("https://", 0) == 0) {
+        static const char *vercelHostEnvVars[] = {
+            "VERCEL_URL",
+            "VERCEL_BRANCH_URL",
+            "VERCEL_PROJECT_PRODUCTION_URL"
+        };
+        for (const char *envName : vercelHostEnvVars) {
+            const char *envHost = std::getenv(envName);
+            if (envHost && MatchesHttpsHost(origin, envHost)) {
+                return true;
+            }
+        }
+
+        const std::string forwardedProto = request.get_header_value("X-Forwarded-Proto");
+        if (forwardedProto.empty() || forwardedProto == "https") {
+            std::string forwardedHost = request.get_header_value("X-Forwarded-Host");
+            const std::size_t commaPos = forwardedHost.find(',');
+            if (commaPos != std::string::npos) {
+                forwardedHost = forwardedHost.substr(0, commaPos);
+            }
+            while (!forwardedHost.empty() && forwardedHost.back() == ' ') {
+                forwardedHost.pop_back();
+            }
+            if (!forwardedHost.empty() && MatchesHttpsHost(origin, forwardedHost)) {
+                return true;
+            }
+            const std::string hostHeader = request.get_header_value("Host");
+            if (!hostHeader.empty() && MatchesHttpsHost(origin, hostHeader)) {
+                return true;
+            }
+        }
+    }
     return false;
 }
 
 bool IsAllowedOrigin(const httplib::Request &request, httplib::Response &response) {
     const std::string origin = request.get_header_value("Origin");
-    if (!origin.empty() && !IsAllowedFrontendOrigin(origin)) {
+    if (!origin.empty() && !IsAllowedFrontendOrigin(request, origin)) {
         SetError(response, 403, "Request origin is not allowed");
         return false;
     }
@@ -1749,9 +1844,15 @@ int WeekdayIndex(const std::string &day) {
 int GetCurrentWeekdayIndex() {
     const std::time_t now = std::time(nullptr);
     std::tm localTime = {};
+#ifdef _WIN32
     if (localtime_s(&localTime, &now) != 0) {
         return 0;
     }
+#else
+    if (localtime_r(&now, &localTime) == nullptr) {
+        return 0;
+    }
+#endif
     // tm_wday in <ctime>: 0 = Sunday, 1 = Monday, ..., 6 = Saturday
     // DayName expects: 0 = Monday, 1 = Tuesday, ..., 5 = Saturday, 6 = Sunday
     return (localTime.tm_wday + 6) % 7;
@@ -2799,12 +2900,12 @@ int Main(int argc, char **argv) {
     server.set_pre_routing_handler([](const httplib::Request &request,
                                       httplib::Response &response) {
         const std::string origin = request.get_header_value("Origin");
-        if (IsAllowedFrontendOrigin(origin)) {
+        if (IsAllowedFrontendOrigin(request, origin)) {
             response.set_header("Access-Control-Allow-Origin",
                                 !origin.empty() ? origin : g_frontendOrigin);
         }
         if (request.method == "OPTIONS") {
-            if (IsAllowedFrontendOrigin(origin)) {
+            if (IsAllowedFrontendOrigin(request, origin)) {
                 response.status = 204;
             } else {
                 response.status = 403;
@@ -2816,7 +2917,7 @@ int Main(int argc, char **argv) {
 
     server.Options(R"(.*)", [](const httplib::Request &request, httplib::Response &response) {
         const std::string origin = request.get_header_value("Origin");
-        if (IsAllowedFrontendOrigin(origin)) {
+        if (IsAllowedFrontendOrigin(request, origin)) {
             response.set_header("Access-Control-Allow-Origin",
                                 !origin.empty() ? origin : g_frontendOrigin);
             response.status = 204;
@@ -3636,11 +3737,31 @@ int Main(int argc, char **argv) {
         }
     });
 
-    const int port = std::getenv("EDUMIND_PORT")
+    const char *staticDirEnv = std::getenv("EDUMIND_STATIC_DIR");
+    if (staticDirEnv && staticDirEnv[0]) {
+        if (!server.set_mount_point("/", staticDirEnv)) {
+            throw std::runtime_error(
+                std::string("EDUMIND_STATIC_DIR is not a valid directory: ") + staticDirEnv);
+        }
+        std::cout << "Serving static frontend from: " << staticDirEnv << '\n';
+    }
+
+#ifdef _WIN32
+    const int port = (std::getenv("EDUMIND_PORT") && std::getenv("EDUMIND_PORT")[0])
                          ? std::stoi(std::getenv("EDUMIND_PORT"))
                          : 8080;
     const char *bindAddress = "127.0.0.1";
-    std::cout << "EduMind API listening at http://127.0.0.1:" << port << '\n'
+#else
+    const char *edumindPortEnv = std::getenv("EDUMIND_PORT");
+    const char *vercelPortEnv = std::getenv("PORT");
+    const int port = (edumindPortEnv && edumindPortEnv[0])
+                         ? std::stoi(edumindPortEnv)
+                         : ((vercelPortEnv && vercelPortEnv[0])
+                                ? std::stoi(vercelPortEnv)
+                                : 80);
+    const char *bindAddress = "0.0.0.0";
+#endif
+    std::cout << "EduMind API listening at http://" << bindAddress << ":" << port << '\n'
               << "Using SQLite database: " << databasePath << '\n';
     if (!server.listen(bindAddress, port)) {
         std::cerr << "Could not start HTTP server on port " << port << '\n';
